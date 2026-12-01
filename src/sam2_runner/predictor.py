@@ -137,7 +137,7 @@ def checkpoint_dir(data_root: Path, cfg: ModelsConfig | None = None) -> Path:
     """Return the folder under the data root that holds the checkpoints.
 
     Args:
-        data_root: Root folder of the data (Drive folder on Colab).
+        data_root: Root folder of the data (the folder SAM2FR_DATA_ROOT points to).
         cfg: Models config; loaded from configs/models.yaml when None.
 
     Returns:

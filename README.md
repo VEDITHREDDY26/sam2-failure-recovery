@@ -21,6 +21,22 @@ frozen beforehand. Scores are J, F and J&F from the official evaluators, plus FP
 precision / recall / PR-AUC, and per-video improved / worse / unchanged counts with bootstrap
 intervals.
 
+## Quick start (Mac or Linux, CPU, no datasets needed)
+
+These commands install the CPU dependencies, run the test suite on a tiny synthetic video and
+rebuild the main results table from the committed per-video CSVs (the output is byte-identical to
+`results/main_table.csv`):
+
+```
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pytest -q
+python -m src.eval.tables --csv-out /tmp/main_table.csv --tex-out /tmp/main_table.tex
+cmp /tmp/main_table.csv results/main_table.csv && echo identical
+```
+
+Re-running SAM 2 and the recovery experiments needs the datasets and a GPU; see Setup and Reproduce.
+
 ## Layout
 
 ```
@@ -32,10 +48,12 @@ src/detection/   failure labels, rule detector, learned detector, streaming adap
 src/oracle/      ground-truth flags and boxes (oracle runs only, named "oracle")
 src/recovery/    aligned CSRT, box check, recovery module, online runner
 src/eval/        official-scorer wrappers, completeness checks, bootstrap, main table
-experiments/     one package per experiment (e1 ... e13) plus run / tuning helpers
+experiments/     one package per experiment: e1 ... e13 (e10_overlays and e10_types for E10,
+                 verify/ for E11), sam2_runs/ (SAM 2 alone), tune_rules/ (rule tuning),
+                 spikes/ (early feasibility check of re-prompting, not used for any result)
 configs/         YAML / JSON settings; configs/detector/ and configs/verify/ are the frozen ones
 scripts/         checkpoint download, demo video
-notebooks/       Colab notebooks
+notebooks/       optional Colab notebooks (all reported GPU runs used Slurm jobs, see GPU below)
 tests/           pytest suite with a tiny synthetic video (tests/fixtures/)
 results/         per-video and summary CSVs behind every number we report
 figures/         generated figures
@@ -539,9 +557,10 @@ OpenCV's ViT tracker run continuously from the first prompt, re-prompting only w
 score is at least 0.6 (`results/e13_choice.csv`). The choice was frozen (tag `box-frozen`) before
 any test run. Table: `results/e13.csv`, figure: `figures/e13_ladder.png`. Delta is the change in
 J&F in points against SAM 2 alone, with the paired 95% bootstrap interval over videos. Re-prompts
-are followed in brackets by the wrong ones (box IoU < 0.5 with the ground-truth box at the first
-annotated frame at or after the re-prompt, as in E8). SA-V is annotated on every fourth frame, so
-this rule also counts some correct boxes on fast objects as wrong; `results/e13.csv` gives the
+are followed in brackets by the wrong ones: re-prompts after which the method's own mask has IoU < 0.5
+with the ground-truth mask at the re-prompted frame, or at the first annotated frame after it on SA-V
+(as in E8). SA-V is annotated on every fourth frame, so this rule also counts some correct re-prompts
+on fast objects as wrong; `results/e13.csv` gives the
 counts at annotated frames only as well (`reprompts_exact`, `wrong_exact`).
 
 | Model | Method | DAVIS delta | DAVIS better / worse / same | DAVIS re-prompts (wrong) | DAVIS FPS | SA-V delta | SA-V better / worse / same | SA-V re-prompts (wrong) | SA-V FPS |
@@ -564,8 +583,8 @@ SAM 2 alone and loses much less than E2. On SA-V test it is +4.0 [-0.3, +8.6] (T
 better than CSRT: Tiny on SA-V test is -6.0 against -3.9 for E2, a paired difference of -2.2
 [-7.1, +2.6], although it re-prompts about four times less often. The oracle box (E7, Tiny only)
 reaches +3.5 [+0.7, +6.4] on SA-V test, so a better box would still help, but the trackers tried here
-do not provide one: in the pilot, at real failures, no box source gave a box with IoU >= 0.5 against
-the ground truth more than 34% of the time (`real_good_box_share`, view `exact`). Every worse case is
+do not provide one: in the pilot, at real failures, no box source gave a box whose IoU with the ground-truth box (a box comparison, unlike the mask-based
+wrong count above) was at least 0.5 more than 34% of the time (`real_good_box_share`, view `exact`). Every worse case is
 kept. Large's four worse videos are kite-surf (one object -47 points after one re-prompt),
 sav_040678 (-37 after one re-prompt), sav_025271 (one object -17 after three re-prompts) and
 sav_041173 (-4.5 after one re-prompt). The gated runs reach 8.3 (Tiny) and 5.0 (Large) FPS on
