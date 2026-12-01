@@ -1,4 +1,4 @@
-"""E8 helper: which re-prompts produced a wrong mask (needs ground truth, so Newton only).
+"""E8 helper: which re-prompts produced a wrong mask (reads ground truth; runs next to the data).
 
     python -m experiments.e8.wrong_reprompts --config configs/recovery/rules_csrt_tiny.yaml \
         --splits davis_val sav_test [--results-dir results]
