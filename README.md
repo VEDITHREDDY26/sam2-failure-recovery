@@ -1,43 +1,91 @@
-# SAM 2 Failure Recovery
+# Detecting and Recovering from Tracking Failures in SAM 2
 
-A training-free wrapper around SAM 2.1 for semi-supervised video object segmentation. SAM 2 is
-prompted with a box on the first frame in which an object is visible. The wrapper then watches
-SAM 2's own outputs (object score, change in mask area, jump of the mask centre, abrupt
-disappearance) to flag frames where SAM 2 has lost the object, either with hand-set rules or with
-a learned classifier. At a flagged frame it re-prompts SAM 2 with a box from a CSRT tracker that
-is kept aligned with SAM 2's last reliable mask, and re-propagates the following frames. SAM 2
-weights and the official scorers are used unmodified.
+**An oracle-guided analysis of training-free failure recovery for video object segmentation**
 
-We compare three systems, each on DAVIS 2017 val (30 videos, 61 objects) and on a seeded
-60-video subset of the SA-V test set (105 objects), with SAM 2.1 Hiera-Tiny and Hiera-Large:
+Shreshta Reddy Saireddy · Vedith Reddy Kommula — CAP 5415 Computer Vision, University of Central Florida, Fall 2026
 
-- a CSRT + GrabCut baseline (no SAM 2),
-- SAM 2 alone,
-- SAM 2 + our failure detector and recovery step.
+SAM 2 is the state of the art in semi-supervised video object segmentation, but it still loses the
+target under occlusion, distractors and fast motion, and often does not recover. This repository
+contains a complete, training-free wrapper around an **unmodified SAM 2.1** (Hiera-Tiny and
+Hiera-Large) that
 
-SA-V val is used only for tuning and fitting (rule thresholds, the learned detector, the
-verification rule). DAVIS val and the SA-V test subset are run only with settings that were
-frozen beforehand. Scores are J, F and J&F from the official evaluators, plus FPS, detector
-precision / recall / PR-AUC, and per-video improved / worse / unchanged counts with bootstrap
-intervals.
+1. **detects** tracking failures online, using only SAM 2's own per-frame outputs (object score,
+   change in mask area, jump of the mask centre, abrupt disappearance), and
+2. **recovers** by re-prompting SAM 2 at the flagged frame with a box from a CSRT tracker that is kept
+   aligned with SAM 2's last reliable mask, then re-propagating the following frames,
 
-## Quick start (Mac or Linux, CPU, no datasets needed)
+together with the full evaluation behind our report: a classical CSRT + GrabCut baseline, an oracle
+study that isolates the detector from the re-prompt box, two recovery extensions, and analyses of
+failure types, speed and where recovery helps. Every number we report is backed by a per-video CSV in
+`results/` and can be regenerated from the commands below.
 
-These commands install the CPU dependencies, run the test suite on a tiny synthetic video and
-rebuild the main results table from the committed per-video CSVs (the output is byte-identical to
-`results/main_table.csv`):
+## Contents
 
+- [Overview](#overview)
+- [Headline results](#headline-results)
+- [Repository structure](#repository-structure)
+- [Quick start](#quick-start-mac-or-linux-cpu-no-datasets-needed)
+- [Setup](#setup)
+- [Reproduce](#reproduce)
+- [Detailed results](#detailed-results)
+- [Team and credits](#team-and-credits)
+
+## Overview
+
+```mermaid
+flowchart LR
+    A["Frame t"] --> B["SAM 2.1 video predictor<br/>(unmodified)"]
+    B --> C["Mask and object score"]
+    C --> D{"Failure detector<br/>4 rules on t and t-1"}
+    D -- "no flag" --> E["Re-initialise CSRT<br/>on the reliable mask"]
+    D -- "flag" --> F["Aligned CSRT box<br/>+ box sanity check"]
+    F -- "valid box" --> G["Re-prompt SAM 2 at t,<br/>replay earlier frames,<br/>resume from t"]
+    G --> B
 ```
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-pytest -q
-python -m src.eval.tables --csv-out /tmp/main_table.csv --tex-out /tmp/main_table.tex
-cmp /tmp/main_table.csv results/main_table.csv && echo identical
-```
 
-Re-running SAM 2 and the recovery experiments needs the datasets and a GPU; see Setup and Reproduce.
+| | |
+|---|---|
+| **Task** | Semi-supervised VOS from a first-frame box prompt |
+| **Model** | SAM 2.1 Hiera-Tiny and Hiera-Large, official weights, used as a library |
+| **Data** | DAVIS 2017 val (30 videos, 61 objects); SA-V val (155 videos, tuning only); a seeded 60-video SA-V test subset (105 objects) |
+| **Metrics** | J, F, J&F from the official DAVIS and SA-V evaluators; FPS; detector precision, recall, PR-AUC; paired bootstrap intervals and per-video better / worse / same counts |
+| **Protocol** | Every threshold and model choice is tuned on SA-V val and frozen (git tags) before any test run; ground truth is never read at inference; oracle runs are named `oracle` everywhere |
+| **Experiments** | E1-E13: baseline, full system, rule ablation, threshold sweep, learned detector, model size, oracle study, tracker variants, timing, qualitative results and failure types, verified recovery, where recovery helps, a stronger re-prompt box |
 
-## Layout
+## Headline results
+
+J&F (%) with 95% bootstrap intervals over videos; the change is the paired difference to SAM 2
+alone, in points (`results/main_table.csv`).
+
+| Method | DAVIS 2017 val | change | SA-V test subset | change |
+|---|---|---|---|---|
+| CSRT + GrabCut (classical baseline) | 34.8 [30.1, 39.7] | | 25.5 [21.1, 29.7] | |
+| SAM 2.1 Tiny | 83.9 [77.1, 89.7] | | 70.6 [65.1, 75.8] | |
+| SAM 2.1 Tiny + our recovery | 82.9 [75.5, 89.4] | -1.1 [-3.1, +0.5] | 66.7 [61.1, 71.9] | -3.9 [-8.6, +0.6] |
+| SAM 2.1 Large | 87.0 [80.3, 92.6] | | 76.7 [71.5, 81.2] | |
+| SAM 2.1 Large + our recovery | 86.5 [80.1, 91.9] | -0.5 [-1.6, +0.5] | 69.5 [63.6, 75.1] | -7.2 [-11.5, -3.2] |
+
+**Key findings**
+
+- **SAM 2 is far ahead of the classical baseline** (+45 to +52 J&F points), yet it still fails
+  on 26.0% (Tiny) and 19.4% (Large) of annotated SA-V test frames (`results/failure_stats.csv`).
+- **Training-free recovery, as designed, does not beat SAM 2 alone.** It lowers J&F in all four
+  model and test-set cells; only the Large SA-V loss is significant, and every worse case is reported.
+- **The re-prompt box is the main bottleneck (oracle study, Tiny).** On SA-V test, a ground-truth box
+  turns the change from -3.9 into +3.5 points, ground-truth failure flags only into -1.0, and both
+  together into +8.2 (`results/e7.csv`): re-prompting can help, but only with a correct box.
+- **SAM 2's own signals are weak failure detectors.** No threshold setting reaches precision above
+  0.40 on SA-V val (`results/e4.csv`), and a learned logistic regression on the same signals does not
+  change the picture (`results/e5.csv`). Most re-prompts are false alarms on objects SAM 2 was still
+  tracking (62% for Tiny on SA-V val, `results/e12_false_alarms.csv`).
+- **Simple fixes do not close the gap.** A verification step finds no safe re-prompt to accept (E11),
+  and a confidence-gated ViT tracker removes most of the damage (+6.6 points over the CSRT recovery for
+  Large on SA-V test) but does not beat SAM 2 alone (E13, `results/e13.csv`).
+
+Our numbers use a first-frame **box** prompt for every method, so they are comparable with each
+other but not with leaderboard results, which prompt with the first-frame mask.
+
+## Repository structure
 
 ```
 src/common/      config loader, mask PNG I/O, boxes, per-frame signal schema
@@ -54,10 +102,28 @@ experiments/     one package per experiment: e1 ... e13 (e10_overlays and e10_ty
 configs/         YAML / JSON settings; configs/detector/ and configs/verify/ are the frozen ones
 scripts/         checkpoint download, demo video
 notebooks/       optional Colab notebooks (all reported GPU runs used Slurm jobs, see GPU below)
-tests/           pytest suite with a tiny synthetic video (tests/fixtures/)
+tests/           pytest suite (862 tests) with a tiny synthetic video (tests/fixtures/)
 results/         per-video and summary CSVs behind every number we report
 figures/         generated figures
 ```
+
+Every module, class and function is documented, and `ruff` enforces docstrings on new code.
+
+## Quick start (Mac or Linux, CPU, no datasets needed)
+
+These commands install the CPU dependencies, run the test suite on a tiny synthetic video and
+rebuild the main results table from the committed per-video CSVs (the output is byte-identical to
+`results/main_table.csv`):
+
+```
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pytest -q
+python -m src.eval.tables --csv-out /tmp/main_table.csv --tex-out /tmp/main_table.tex
+cmp /tmp/main_table.csv results/main_table.csv && echo identical
+```
+
+Re-running SAM 2 and the recovery experiments needs the datasets and a GPU; see Setup and Reproduce.
 
 ## Setup
 
@@ -519,13 +585,17 @@ python -m experiments.e13.table
 python -m experiments.e13.figure
 ```
 
-## Results
 
-Main table (`results/main_table.csv`, same rounding as `python -m src.eval.tables`): J&F in
-percent with a 95% bootstrap interval over videos (10,000 resamples, seed 5415); delta is the
-paired difference to SAM 2 alone; better / worse / same counts videos. FPS is frames per second
-of the whole method on the hardware shown. DAVIS 2017 val: 30 videos, 61 objects. SA-V test
-subset: 60 videos, 105 objects.
+## Detailed results
+
+### Main table
+
+`results/main_table.csv` (same rounding as `python -m src.eval.tables`): J&F in percent with a 95%
+bootstrap interval over videos (10,000 resamples, seed 5415); delta is the paired difference to
+SAM 2 alone; better / worse / same counts videos. FPS is frames per second of compute on the
+hardware shown (the baseline ran on an Apple M4 CPU, recorded as `arm`; SAM 2 on an NVIDIA H100 PCIe
+GPU), so baseline and SAM 2 speeds are not a same-hardware comparison. DAVIS 2017 val: 30 videos,
+61 objects. SA-V test subset: 60 videos, 105 objects.
 
 | Method | DAVIS J&F (%) | DAVIS delta | DAVIS better / worse / same | DAVIS FPS | SA-V J&F (%) | SA-V delta | SA-V better / worse / same | SA-V FPS | Hardware |
 |---|---|---|---|---|---|---|---|---|---|
@@ -535,18 +605,30 @@ subset: 60 videos, 105 objects.
 | SAM 2 Large | 87.0 [80.3, 92.6] | -- | -- | 5.87 | 76.7 [71.5, 81.2] | -- | -- | 6.22 | GPU: NVIDIA H100 PCIe |
 | SAM 2 Large + fix | 86.5 [80.1, 91.9] | -0.5 [-1.6, +0.5] | 2 / 5 / 23 | 2.97 | 69.5 [63.6, 75.1] | -7.2 [-11.5, -3.2] | 15 / 37 / 8 | 0.83 | GPU: NVIDIA H100 PCIe |
 
-In this study the fix lowers J&F in all four model x test-set cells. The interval of the change
-includes zero on DAVIS val for both models and on the SA-V test subset for Tiny; it lies entirely
-below zero only for Large on the SA-V test subset. More videos get worse than get better in
-every cell except Tiny on DAVIS val, where the counts are 5 better and 4 worse. The fix also
-runs at roughly half the speed of SAM 2 alone or less, because each re-prompt re-runs the
-frames before it (E9 times the components). The oracle study (E7) and the extension runs
-(E11, E12, E13) look at this further; their tables are in `results/`.
+The fix lowers J&F in all four model x test-set cells. The interval of the change includes zero on
+DAVIS val for both models and on the SA-V test subset for Tiny; it lies entirely below zero only for
+Large on the SA-V test subset. More videos get worse than get better in every cell except Tiny on
+DAVIS val (5 better, 4 worse). The fix also runs at about half the speed of SAM 2 alone or less,
+because each re-prompt re-runs the frames before it (E9 times the components). The oracle study
+(E7) and the extensions (E11, E12, E13) explain this; their tables are in `results/`.
 
-The first-frame prompt is a box built from the ground-truth mask of the object's first annotated
-frame. The DAVIS and SA-V leaderboards prompt SAM 2 with that mask itself. Our numbers therefore
-are not comparable with leaderboard numbers. They are comparable with each other, because all
-three systems get the same boxes.
+### Where to find each result
+
+| Experiment | Question | Table | Figure |
+|---|---|---|---|
+| E1 | Baseline vs SAM 2 alone, speed | `results/e1.csv` | `figures/e1_jf_fps.png` |
+| E2 | Full system vs SAM 2 alone; seeded rerun check | `results/e2.csv`, `results/main_table.csv`, `results/e2_rerun_check.csv` | |
+| E3 | Rule ablation (Tiny) | `results/e3.csv` | `figures/e3_ablation.png` |
+| E4 | Threshold sweep on SA-V val | `results/e4.csv`, `results/rules_sav_val.csv` | `figures/e4_pr_curve.png` |
+| E5 | Rules vs learned detector (Tiny) | `results/e5.csv` | |
+| E6 | Tiny vs Large | `results/e6.csv` | |
+| E7 | Oracle study: detector or box? (Tiny) | `results/e7.csv` | `figures/e7_decomposition.png` |
+| E8 | CSRT re-initialised vs continuous (Tiny) | `results/e8.csv` | `figures/e8_jf.png` |
+| E9 | Cost of each component | `results/e9.csv` | |
+| E10 | Qualitative results, failure types | `results/e10_*.csv` | `figures/e10_*.png` |
+| E11 | Verified recovery | `results/e11.csv`, `results/verify_sav_val.csv` | |
+| E12 | Where recovery helps or hurts | `results/e12_*.csv` | `figures/e12_*.png` |
+| E13 | Stronger, independent re-prompt box | `results/e13*.csv` | `figures/e13_ladder.png` |
 
 ### Extension E13: a stronger re-prompt box
 
@@ -591,20 +673,23 @@ sav_041173 (-4.5 after one re-prompt). The gated runs reach 8.3 (Tiny) and 5.0 (
 SA-V test against 11.7 and 6.2 for SAM 2 alone, because the tracker runs on every frame. On DAVIS val
 the FPS differences to SAM 2 alone are within the run-to-run variation of separate jobs.
 
-## Credits
+## Team and credits
 
-- Shreshta Reddy Saireddy wrote the SAM 2.1 install and setup, the SAM 2 runner
+The two of us worked side by side for most of the project, discussing the design, debugging and
+checking results together; the list below shows who wrote and committed each part of the code.
+
+- **Shreshta Reddy Saireddy** wrote the SAM 2.1 install and setup, the SAM 2 runner
   (`src/sam2_runner/`), the official-scorer wrappers and completeness check (`src/eval/score.py`,
   `davis_scores.py`, `sav_scores.py`, `evaluators.py`, `get_evaluators.py`, `check_complete.py`,
   `completeness.py`, `rows.py`), the failure labels (`src/detection/labels.py`), the SAM 2 run
   helpers (`experiments/sam2_runs/`: prompts, scoring, failure counts), the checkpoint download
   script and the notebooks `notebooks/run_sam2.ipynb` and `notebooks/sam2_smoke.ipynb`.
-- Vedith Reddy Kommula wrote the rest: data loaders, CSRT + GrabCut baseline, oracles, aligned
-  CSRT and box check, rule and learned detectors, recovery module and online runner, bootstrap
-  and tables, the ViT and motion box sources and the gate, experiments E1 to E13, figures and
-  demo video.
-- Third party, used unmodified: SAM 2.1 (Meta, github.com/facebookresearch/sam2, pinned commit in
+- **Vedith Reddy Kommula** wrote the data loaders, the CSRT + GrabCut baseline, the oracles, the
+  aligned CSRT and box check, the rule and learned detectors, the recovery module and online runner,
+  the bootstrap and tables, the ViT and motion box sources and the gate, experiments E1 to E13, the
+  figures and the demo video.
+- **Third party, used unmodified:** SAM 2.1 (Meta, github.com/facebookresearch/sam2, pinned commit in
   `requirements-colab.txt`), the DAVIS 2017 evaluator and the SA-V evaluator (pinned commits,
-  fetched by `src.eval.get_evaluators`), the DAVIS 2017 and SA-V datasets, OpenCV (CSRT,
-  GrabCut, the ViT tracker) and the VitTrack model `object_tracking_vittrack_2023sep.onnx` from
-  the OpenCV model zoo (sha256 pinned in `configs/recovery/vit.yaml`).
+  fetched by `src.eval.get_evaluators`), the DAVIS 2017 and SA-V datasets, OpenCV (CSRT, GrabCut, the
+  ViT tracker) and the VitTrack model `object_tracking_vittrack_2023sep.onnx` from the OpenCV model zoo
+  (sha256 pinned in `configs/recovery/vit.yaml`).
